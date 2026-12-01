@@ -44,19 +44,64 @@ def seeds(question: str, g=None, k_pages: int = 3) -> list[str]:
       2. the pages of the top-`k_pages` BM25 chunks for the question ("page:<slug>").
     """
     g = g or graph()
-    # Part 6 — TODO: label match in the question + BM25 page seeds
-    raise NotImplementedError("TODO(Part 6): label match in the question + BM25 page seeds")
+    q_low = canon(question)
+    matched: list[tuple[int, str]] = []
+
+    for n, d in g.nodes(data=True):
+        if d.get("type") in ("Page", "Section", "Object"):
+            continue
+        key = canon(d.get("label", ""))
+        if not key:
+            continue
+        if " " not in key and "." not in key and len(key) < 4:
+            continue
+        if re.search(rf"(?<![a-z0-9_]){re.escape(key)}(?![a-z0-9_])", q_low):
+            matched.append((len(key), n))
+
+    # Ưu tiên thực thể dài / cụ thể nhất trước
+    matched.sort(key=lambda x: -x[0])
+    out: list[str] = [n for _, n in matched]
+
+    # Thêm các trang từ top-k_pages BM25
+    for c in get_retriever().search(question, k_pages):
+        p_node = f"page:{c['slug']}"
+        if p_node in g and p_node not in out:
+            out.append(p_node)
+
+    return list(dict.fromkeys(out)) 
 
 
 # --------------------------------------------------------------------------- expand
 def expand(g, start: list[str], hops: int = 2) -> tuple[set[str], list[tuple]]:
-    """Breadth-first walk from the seeds over edges in BOTH directions (g.out_edges and
-    g.in_edges), up to `hops` steps. Ignore edges whose relation is in SKIP_RELATIONS.
-    A node with total degree > HUB_DEGREE may be reached but is not expanded further
-    (seeds are always expanded). Returns (visited nodes, list of traversed edges as
-    (u, v, data) tuples, each edge once)."""
-    # Part 6 — TODO: BFS over in+out edges with relation filter and hub cut-off
-    raise NotImplementedError("TODO(Part 6): BFS over in+out edges with relation filter and hub cut-off")
+    """Breadth-first walk from the seeds over in+out edges up to `hops` steps."""
+    seed_set = {s for s in start if s in g}
+    visited: set[str] = set(seed_set)
+    seen_edges: set[tuple] = set()
+    edges: list[tuple] = []
+    q: deque[tuple[str, int]] = deque((s, 0) for s in start if s in g)
+
+    while q:
+        curr, depth = q.popleft()
+        if depth >= hops:
+            continue
+        if curr not in seed_set and g.degree(curr) > HUB_DEGREE:
+            continue
+
+        incident = list(g.out_edges(curr, keys=True, data=True)) + list(g.in_edges(curr, keys=True, data=True))
+        for u, v, k, d in incident:
+            if d.get("relation") in SKIP_RELATIONS:
+                continue
+            ekey = (u, v, k)
+            if ekey not in seen_edges:
+                seen_edges.add(ekey)
+                edges.append((u, v, d))
+            nxt = v if u == curr else u
+            if nxt not in visited:
+                visited.add(nxt)
+                if depth + 1 < hops and (nxt in seed_set or g.degree(nxt) <= HUB_DEGREE):
+                    q.append((nxt, depth + 1))
+
+    return visited, edges
 
 
 # --------------------------------------------------------------------------- textualize
@@ -77,9 +122,54 @@ def textualize(g, question: str, nodes: set[str], edges: list[tuple]) -> tuple[s
       cite them, keep MAX_PAGES, and add the best BM25 chunk *from that page* for the question.
       Format passages as "[slug] text" so generate() can cite them.
     """
-    # Part 6 — TODO: rank + format facts, then attach one passage per top page
-    raise NotImplementedError("TODO(Part 6): rank + format facts, then attach one passage per top page")
+    q_tokens = set(tokenize(question))
 
+    # 1. Lọc và xếp hạng facts
+    kept = [
+        (u, v, d) for u, v, d in edges
+        if d.get("layer") == "llm" or d.get("relation") in ("RELATED", "LINKS_TO", "MENTIONS")
+    ]
+    kept.sort(key=lambda e: -_edge_score(e[2], q_tokens, g, e[0], e[1]))
+    top_facts = kept[:MAX_FACTS]
+
+    fact_lines: list[str] = []
+    page_counts: dict[str, int] = {}
+    for u, v, d in top_facts:
+        src = d.get("source", "")
+        ev = d.get("evidence", "")
+        if d.get("layer") == "llm" and ev:
+            fact_lines.append(f"{_label(g, u)} -[{d['relation']}]-> {_label(g, v)}   [{src}] \"{ev}\"")
+        else:
+            fact_lines.append(f"{_label(g, u)} -[{d['relation']}]-> {_label(g, v)}   [{src}]")
+        if src:
+            page_counts[src] = page_counts.get(src, 0) + 1
+
+    # 2. Chọn tối đa MAX_PAGES từ các node page:<slug> đã đi qua, xếp theo số fact trích dẫn
+    reached_slugs = [n[5:] for n in nodes if n.startswith("page:")]
+    reached_slugs.sort(key=lambda s: (-page_counts.get(s, 0), s))
+    top_pages = reached_slugs[:MAX_PAGES]
+
+    # 3. Lấy chunk BM25 tốt nhất của từng trang trong top_pages
+    ret = get_retriever()
+    scores = ret.bm25.scores(tokenize(question))
+    best_chunk_by_slug: dict[str, tuple[float, dict]] = {}
+    for chunk, sc in zip(ret.chunks, scores):
+        slug = chunk["slug"]
+        if slug in top_pages:
+            if slug not in best_chunk_by_slug or sc > best_chunk_by_slug[slug][0]:
+                best_chunk_by_slug[slug] = (sc, chunk)
+
+    passages = [
+        f"[{slug}] {best_chunk_by_slug[slug][1]['text']}"
+        for slug in top_pages if slug in best_chunk_by_slug
+    ]
+
+    sections = []
+    if fact_lines:
+        sections.append("Knowledge graph facts:\n" + "\n".join(fact_lines))
+    if passages:
+        sections.append("Supporting passages:\n" + "\n\n".join(passages))
+    return "\n\n".join(sections), top_pages
 
 # --------------------------------------------------------------------------- answer
 def answer(question: str, hops: int = 2, hybrid: bool = False) -> dict:

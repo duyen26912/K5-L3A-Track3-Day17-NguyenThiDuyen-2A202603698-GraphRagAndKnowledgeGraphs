@@ -21,7 +21,7 @@ Each page becomes data/raw/<slug>.md with a YAML-like header that later parts us
 They are free, deterministic entity mentions: Part 5 turns them into graph edges.
 """
 from __future__ import annotations
-
+import os
 import argparse
 import re
 import time
@@ -186,7 +186,8 @@ def read_page(path) -> dict:
         meta[key.strip()] = value.strip()
     for key in ("links", "symbols"):
         meta[key] = [v for v in meta.get(key, "").split(", ") if v]
-    meta["slug"] = str(path).rsplit("/", 1)[-1][:-3]
+    #meta["slug"] = str(path).rsplit("/", 1)[-1][:-3]
+    meta["slug"] = os.path.basename(str(path))[:-3]
     meta["markdown"] = body
     return meta
 
